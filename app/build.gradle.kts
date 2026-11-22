@@ -51,6 +51,12 @@ android {
             isDebuggable = false
             isJniDebuggable = false
         }
+        create("p") { // Droneboard P: release, installed next to Droneboard, with its own version suffix
+            initWith(getByName("release"))
+            applicationIdSuffix = ".p"
+            versionNameSuffix = ".p" + (System.getenv("DRONEBOARD_P_BUILD") ?: "0")
+            matchingFallbacks += "release"
+        }
         create("nouserlib") { // same as release, but does not allow the user to provide a library
             isMinifyEnabled = true
             isShrinkResources = false
@@ -85,6 +91,11 @@ android {
                 //noinspection ProguardAndroidTxtUsage we intentionally use the "normal" file here
                 variant.proguardFiles.add(project.layout.buildDirectory.file(project.buildFile.parent + "/dontoptimize.pro"))
                 variant.proguardFiles.add(project.layout.buildDirectory.file(project.buildFile.parent + "/proguard-rules.pro"))
+            }
+            if (variant.buildType == "p") {
+                // Droneboard P: every build of the same upstream version still counts as an update
+                val build = (System.getenv("DRONEBOARD_P_BUILD") ?: "0").toInt() % 1000
+                variant.outputs.forEach { it.versionCode.set(defaultConfig.versionCode!! * 1000 + build) }
             }
             variant.outputs.forEach { output ->
                 if (output is com.android.build.api.variant.impl.VariantOutputImpl) {

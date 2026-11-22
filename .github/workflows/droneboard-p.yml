@@ -1,0 +1,124 @@
+# Droneboard P: keep the fork's "p" branch rebased on upstream Droneboard and publish a signed APK release for
+# Obtainium (https://github.com/pLum0/droneboard-p/releases). The only change to Droneboard: dictation goes to
+# the phone's speech recognition service (e.g. Parakeetype) when Offline Speech to Text is not installed.
+#
+#   weekly (Mon) / manual:  rebase p onto jooray/droneboard main; only if upstream moved: build + release
+#   push to p:              build + release (our own changes)
+#   failure (e.g. a rebase conflict): nothing is published, ntfy notification (priority 4)
+#
+# Secrets: DRONEBOARD_P_KEYSTORE_B64 (base64 of the .jks), DRONEBOARD_P_STORE_PASSWORD, DRONEBOARD_P_KEY_ALIAS,
+#          DRONEBOARD_P_KEY_PASSWORD, NTFY_URL (https://<server>/<topic>)
+name: Droneboard P
+
+on:
+  schedule:
+    - cron: "37 3 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [p]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: droneboard-p
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: p
+          fetch-depth: 0
+
+      - name: Rebase onto upstream Droneboard
+        id: rebase
+        run: |
+          git config user.name "droneboard-p-bot"
+          git config user.email "droneboard-p-bot@users.noreply.github.com"
+          git remote add upstream https://github.com/jooray/droneboard.git
+          git fetch --quiet upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "p already contains upstream main"
+            echo "moved=false" >> "$GITHUB_OUTPUT"
+          else
+            if ! git rebase upstream/main; then
+              git rebase --abort
+              echo "::error::rebase onto upstream main has conflicts - resolve by hand"
+              exit 1
+            fi
+            echo "moved=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decide whether to build
+        id: decide
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] || [ "${{ steps.rebase.outputs.moved }}" = "true" ] \
+             || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "upstream unchanged, nothing to do"
+          fi
+
+      - uses: actions/setup-java@v4
+        if: steps.decide.outputs.build == 'true'
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Build signed APK
+        if: steps.decide.outputs.build == 'true'
+        env:
+          DRONEBOARD_P_BUILD: ${{ github.run_number }}
+          STORE_PASSWORD: ${{ secrets.DRONEBOARD_P_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DRONEBOARD_P_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.DRONEBOARD_P_KEY_PASSWORD }}
+        run: |
+          KEYSTORE="$RUNNER_TEMP/droneboard-p.jks"
+          export APP_SIGNING_PROPERTIES="$RUNNER_TEMP/signing.properties"
+          echo "${{ secrets.DRONEBOARD_P_KEYSTORE_B64 }}" | base64 -d > "$KEYSTORE"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE" "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > "$APP_SIGNING_PROPERTIES"
+          ./gradlew --no-daemon --console=plain :app:assembleP
+          rm -f "$KEYSTORE" "$APP_SIGNING_PROPERTIES"
+          APK=$(ls app/build/outputs/apk/p/*.apk | head -1)
+          AAPT2=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)aapt2
+          VERSION=$("$AAPT2" dump badging "$APK" | grep -o "versionName='[^']*'" | cut -d"'" -f2)
+          "$(dirname "$AAPT2")/apksigner" verify "$APK"
+          # a release must never go out signed with the debug key (no secrets = unsigned or debug-signed)
+          "$(dirname "$AAPT2")/apksigner" verify --print-certs "$APK" | grep -q "CN=Droneboard P" \
+            || { echo "::error::APK is not signed with the Droneboard P key"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          cp "$APK" "droneboard-p-$VERSION.apk"
+
+      - name: Push rebased branch
+        if: steps.rebase.outputs.moved == 'true' && steps.decide.outputs.build == 'true'
+        run: |
+          git push --force-with-lease origin HEAD:p
+          git push origin upstream/main:main
+
+      - name: Release
+        if: steps.decide.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          UPSTREAM=$(git rev-parse --short upstream/main)
+          # --repo: with the "upstream" remote present, gh would otherwise target jooray/droneboard
+          gh release create "v$VERSION" "droneboard-p-$VERSION.apk" --repo "${{ github.repository }}" \
+            --target "$(git rev-parse HEAD)" \
+            --title "Droneboard P $VERSION" \
+            --notes "Droneboard (upstream main $UPSTREAM) with dictation through the phone's speech recognition service (e.g. Parakeetype) when Offline Speech to Text is not installed. Built by ${{ github.event_name }}."
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+        run: |
+          [ -n "$NTFY_URL" ] || exit 0
+          curl -s -H "Priority: 4" -H "Title: Droneboard P build failed" -H "Tags: warning" \
+            -d "Workflow ${{ github.event_name }} failed (rebase conflict or build error): ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            "$NTFY_URL" > /dev/null
