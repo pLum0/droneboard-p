@@ -112,6 +112,8 @@ class OsttTranscriber(
                 .firstOrNull { it.serviceInfo.exported && it.serviceInfo.enabled }
                 ?.let { ComponentName(it.serviceInfo.packageName, it.serviceInfo.name) }
         }.getOrNull()
+            // Droneboard P: without OSTT, the phone's speech recognition service
+            ?: if (installed(context)) null else SystemRecognizer.fallbackComponent(context)
 
         /** Whether the OSTT package is on the phone at all, with or without a usable recognizer. */
         fun installed(context: Context): Boolean = runCatching {
@@ -344,7 +346,7 @@ class OsttTranscriber(
         val own = runCatching(words).getOrDefault(emptyList())
         if (own.isNotEmpty()) intent.putStringArrayListExtra(EXTRA_BIASING_STRINGS, ArrayList(own))
         Log.i(TAG, "request carries ${own.size} preferred words")
-        return intent
+        return SystemRecognizer.extend(context, intent) // Droneboard P
     }
 
     /** A request whose audio comes through the pipe [readEnd]: 16 kHz mono PCM16. */
